@@ -1,7 +1,7 @@
 #pragma once
 // Direct ports of the small helper classes in garrido_brain_v01.py:
 // CFsubcomplex, CFsubcomplexALT, MFsubcomplex, PFSpikeHistory, ltd_kernel,
-// dcn_stdp_kernel, kernel_window.
+// dcn_stdp_kernel, dcn_kernel_integral, SymCosTrace.
 
 #include <vector>
 #include <cmath>
@@ -262,19 +262,45 @@ inline double ltd_kernel(double x, double dk = DK, double tau_ltd = TAU_LTD) {
 }
 
 // Symmetric DCN STDP kernel, Luque et al. 2016 Eq. 5 (MF-DCN) and the cos^2 term of
-// Eq. 8 (PC-DCN): k(x) = exp(-|beta*x|) * cos(x)^2, x = lag*dt/sigma. Only the main
-// lobe |x| < pi/2 is kept (the paper's beta is there to damp the later lobes; here
-// they are cut off). lag is in ticks (>= 0, the kernel is symmetric). k(0) = 1.
+// Eq. 8 (PC-DCN), in the form of the authors' EDLUT code (SimetricCosState):
+// k(t) = exp(-exponent*|t|/tau) * cos(pi/2 * t/tau)^2, t = lag*dt. The later cos^2 lobes
+// are kept, damped only by the exponential. lag is in ticks (>= 0, symmetric). k(0) = 1.
 inline constexpr double DCN_KERNEL_PI = 3.14159265358979323846;  // np.pi
 
-inline double dcn_stdp_kernel(double lag, double dt, double sigma, double beta = 1.0) {
-    const double x = lag * dt / sigma;
-    if (std::abs(x) >= DCN_KERNEL_PI / 2) return 0.0;
-    const double c = std::cos(x);
-    return std::exp(-std::abs(beta * x)) * c * c;
+inline double dcn_stdp_kernel(double lag, double dt, double tau, double exponent = 1.0) {
+    const double t = lag * dt;
+    const double c = std::cos(DCN_KERNEL_PI / 2 * t / tau);
+    return std::exp(-exponent * std::abs(t) / tau) * c * c;
 }
 
-// last lag (ticks) inside the kernel's main lobe, |lag*dt/sigma| < pi/2
-inline int kernel_window(double dt, double sigma) {
-    return static_cast<int>(std::floor(DCN_KERNEL_PI / 2 * sigma / dt));
+// integral of dcn_stdp_kernel over all t (both sides): 1/a + a/(a^2 + 4w^2), a = exponent/tau, w = pi/(2 tau)
+inline double dcn_kernel_integral(double tau, double exponent = 1.0) {
+    const double a = exponent / tau, w = DCN_KERNEL_PI / (2 * tau);
+    return 1.0 / a + a / (a * a + 4 * w * w);
 }
+
+// Per-synapse sum over past spikes of dcn_stdp_kernel(time since the spike), kept exactly with
+// three state variables (cos^2, sin^2 and sin*cos parts) that decay and rotate every step, as in
+// EDLUT's SimetricCosState. C right after a spike is added includes it with k(0) = 1.
+struct SymCosTrace {
+    std::vector<double> C, S, X;
+    double e = 0.0, cc = 0.0, ss = 0.0, cs = 0.0;
+    SymCosTrace() = default;
+    SymCosTrace(std::size_t n, double tau, double exponent, double dt) : C(n, 0.0), S(n, 0.0), X(n, 0.0) {
+        const double c = std::cos(DCN_KERNEL_PI / 2 * dt / tau), s = std::sin(DCN_KERNEL_PI / 2 * dt / tau);
+        e = std::exp(-exponent * dt / tau);
+        cc = c * c; ss = s * s; cs = c * s;
+    }
+    // move every trace dt forward in time
+    void advance() {
+        for (std::size_t i = 0; i < C.size(); ++i) {
+            const double Ci = C[i], Si = S[i], Xi = X[i];
+            C[i] = e * (Ci * cc + Si * ss - 2 * Xi * cs);
+            S[i] = e * (Si * cc + Ci * ss + 2 * Xi * cs);
+            X[i] = e * (Xi * (cc - ss) + (Ci - Si) * cs);
+        }
+    }
+    void add(const std::vector<uint8_t>& spikes) {
+        for (std::size_t i = 0; i < C.size(); ++i) if (spikes[i]) C[i] += 1.0;
+    }
+};

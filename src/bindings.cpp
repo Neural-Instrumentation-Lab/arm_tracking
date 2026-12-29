@@ -126,13 +126,13 @@ PYBIND11_MODULE(garrido_brain, m) {
 
     // ---------------- free functions ----------------
     m.def("ltd_kernel", &ltd_kernel, py::arg("x"), py::arg("dk") = DK, py::arg("tau_ltd") = TAU_LTD);
-    m.def("dcn_stdp_kernel", [](const std::vector<double>& lags, double dt, double sigma, double beta) {
+    m.def("dcn_stdp_kernel", [](const std::vector<double>& lags, double dt, double tau, double exponent) {
               std::vector<double> out;
               out.reserve(lags.size());
-              for (double lag : lags) out.push_back(dcn_stdp_kernel(lag, dt, sigma, beta));
+              for (double lag : lags) out.push_back(dcn_stdp_kernel(lag, dt, tau, exponent));
               return out;
-          }, py::arg("lags"), py::arg("dt"), py::arg("sigma"), py::arg("beta") = 1.0);
-    m.def("kernel_window", &kernel_window, py::arg("dt"), py::arg("sigma"));
+          }, py::arg("lags"), py::arg("dt"), py::arg("tau"), py::arg("exponent") = 1.0);
+    m.def("dcn_kernel_integral", &dcn_kernel_integral, py::arg("tau"), py::arg("exponent") = 1.0);
     m.def("restrictAngle", py::overload_cast<double>(&restrictAngle), py::arg("angle"));
     m.def("restrictAngle", py::overload_cast<const std::vector<double>&>(&restrictAngle), py::arg("angle"));
     m.def("angle_diff", &angle_diff, py::arg("a"), py::arg("b"));
@@ -152,10 +152,19 @@ PYBIND11_MODULE(garrido_brain, m) {
         .def_readonly("plastic_mf_dcn", &cerebellum::plastic_mf_dcn)
         .def_readonly("plastic_pc_dcn", &cerebellum::plastic_pc_dcn)
         .def_readonly("mf_idx", &cerebellum::mf_idx)
-        .def_readonly("mf_dcn_window", &cerebellum::mf_dcn_window)
-        .def_readonly("pc_dcn_window", &cerebellum::pc_dcn_window)
-        .def_readonly("mf_dcn_kernel", &cerebellum::mf_dcn_kernel)
-        .def_readonly("pc_dcn_kernel", &cerebellum::pc_dcn_kernel)
+        .def_readonly_static("SUBSTEPS", &cerebellum::SUBSTEPS)
+        .def_readonly_static("subStep", &cerebellum::subStep)
+        .def_property_readonly("pc_sub", [](const cerebellum& c) {
+            // spikes of each sub-step of the last tick, [SUBSTEPS x nPC]
+            py::array_t<bool> out({static_cast<std::size_t>(cerebellum::SUBSTEPS), c.n_pc_total});
+            std::copy(c.pc_sub.begin(), c.pc_sub.end(), out.mutable_data());
+            return out;
+        })
+        .def_property_readonly("dcn_sub", [](const cerebellum& c) {
+            py::array_t<bool> out({static_cast<std::size_t>(cerebellum::SUBSTEPS), c.n_dcn_total});
+            std::copy(c.dcn_sub.begin(), c.dcn_sub.end(), out.mutable_data());
+            return out;
+        })
         .def_readonly("mf_dcn_beta", &cerebellum::mf_dcn_beta)
         .def_readonly("pc_dcn_ltp_max", &cerebellum::pc_dcn_ltp_max)
         .def_property_readonly("mf_dcn_wts", [](const cerebellum& c) {

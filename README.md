@@ -120,12 +120,33 @@ Three sites learn. Each can be turned off with `brain.setActiveSites(pf_pc, mf_d
 | PC–DCN | Luque 2016 Eq. 8, symmetric i-STDP. Each PC spike depresses by `PC_DCN_LTD_MAX`, each nearby PC/DCN spike pair potentiates by `LTP_MAX·k(Δt)`, pulling each DCN toward `PC_DCN_DCN_RATE` | `brain.pc_dcn_wts` (one per PC→DCN pair) |
 
 The MF–DCN input uses the same one-hot MF code that drives the GCs (one MF per subgroup per joint
-fires every tick). The weights start where the MF–DCN and PC–DCN drives were fixed before, so with
-only PF–PC plastic the model behaves as it did before. The paper gives no values for the DCN rules.
-The values here are set so the rules balance near the untrained model's PC (~46 Hz) and DCN
-(~153 Hz) rates. The weight caps (1 nS per MF–DCN synapse, 30 nS per PC–DCN synapse) are the per-synapse peak
-conductances from the paper's Table A1. The constants are at the top of `cerebellum` in `garrido_brain_v01.py`
-and `include/cerebellum.hpp`, so a change has to be made in both.
+fires every tick). The weights start where the MF–DCN and PC–DCN drives were fixed before.
+
+**Sub-steps.** The PCs and DCNs run `SUBSTEPS = 8` sub-steps per 2 ms tick (0.25 ms each):
+- PF, MF and CF input arrives at the first sub-step, and a PC spike reaches its DCN in the same
+  sub-step.
+- `pc_out` and `dcnOut` are spike counts per tick. `pc_sub` and `dcn_sub` hold each sub-step's spikes.
+- Without sub-steps, nearly regular DCN firing on the 2 ms grid kept landing spike pairs in the
+  kernel's dips. That broke the PC–DCN rule: DCNs above ~200 Hz ran away.
+- Sub-stepping raised the untrained DCN rate from ~153 to ~190 Hz.
+
+**Kernel.** The kernel matches the authors' EDLUT code (`CODE/`, `SimetricCosState`):
+`k(t) = exp(-|t|/τ)·cos²(πt/2τ)`, with τ = 5 ms and the later lobes kept. As in EDLUT, it is tracked
+exactly with three decaying, rotating state variables per synapse (`SymCosTrace`), so there is no
+lag window.
+
+**Learning rates.** These are not copied from EDLUT. There the DCNs start silent, and the rules
+balance at ~18 Hz of summed PC input (MF–DCN) and ~1.2 Hz of DCN firing (PC–DCN). That doesn't fit
+this model's tonically firing DCNs. Here the LTP:LTD ratio of each rule is set so it balances at the
+untrained model's rates: `MF_DCN_PC_RATE = 45` Hz and `PC_DCN_DCN_RATE = 190` Hz. The balance uses
+the kernel's integral. `PC_DCN_PAIR_FACTOR = 0.96` is the measured fraction of random-timing PC/DCN
+pairs the kernel actually gets in the untrained closed loop. If you change the kernel, the
+sub-steps or the neuron parameters, measure it again.
+
+**Caps and constants.** The weight caps (1 nS per MF–DCN synapse, 30 nS per PC–DCN synapse) are the
+per-synapse peak conductances from the paper's Table A1. The constants are at the top of
+`cerebellum` in `garrido_brain_v01.py` and `include/cerebellum.hpp`, so a change has to be made in
+both.
 
 ### Key simulation settings
 

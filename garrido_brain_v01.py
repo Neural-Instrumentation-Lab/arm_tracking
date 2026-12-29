@@ -177,21 +177,49 @@ def ltd_kernel(x, dk=DK, tau_ltd=TAU_LTD):
     out[mask] = -z * np.exp(z + 1.0)
     return out
 
-def dcn_stdp_kernel(lags, dt, sigma, beta=1.0):
+def dcn_stdp_kernel(lags, dt, tau, exponent=1.0):
     """
-    Symmetric DCN STDP kernel, Luque et al. 2016 Eq. 5 (MF-DCN) and the cos^2 term of Eq. 8 (PC-DCN):
-    k(x) = exp(-|beta*x|) * cos(x)^2, x = lag*dt/sigma. Only the main lobe |x| < pi/2 is kept (the
-    paper's beta is there to damp the later lobes; here they are cut off). lags are in ticks (>= 0,
-    the kernel is symmetric). k(0) = 1.
+    Symmetric DCN STDP kernel, Luque et al. 2016 Eq. 5 (MF-DCN) and the cos^2 term of Eq. 8 (PC-DCN),
+    in the form the authors' EDLUT code uses (SimetricCosState / SimetricCosSTDPState):
+        k(t) = exp(-exponent*|t|/tau) * cos(pi/2 * t/tau)^2,   t = lag*dt
+    i.e. the paper's exp(-|beta*x|)cos(x)^2 with x = pi/2*t/tau (sigma = 2*tau/pi, beta = 2*exponent/pi).
+    The cos^2 is periodic, so the later lobes are kept and only damped by the exponential, as in EDLUT.
+    The brain doesn't sample it (it uses SymCosTrace); kept for plotting and checks. k(0) = 1.
     """
-    x = np.asarray(lags, dtype=np.float64) * dt / sigma
-    out = np.exp(-np.abs(beta * x)) * np.cos(x) ** 2
-    out[np.abs(x) >= np.pi / 2] = 0.0
-    return out
+    t = np.asarray(lags, dtype=np.float64) * dt
+    return np.exp(-exponent * np.abs(t) / tau) * np.cos(np.pi / 2 * t / tau) ** 2
 
-def kernel_window(dt, sigma):
-    """last lag (ticks) inside the kernel's main lobe, |lag*dt/sigma| < pi/2"""
-    return int(np.floor(np.pi / 2 * sigma / dt))
+def dcn_kernel_integral(tau, exponent=1.0):
+    """integral of dcn_stdp_kernel over all t (both sides): 1/a + a/(a^2 + 4w^2), a = exponent/tau, w = pi/(2 tau)"""
+    a, w = exponent / tau, np.pi / (2 * tau)
+    return 1.0 / a + a / (a * a + 4 * w * w)
+
+class SymCosTrace:
+    """
+    Per-synapse sum over past spikes of dcn_stdp_kernel(time since the spike), kept exactly with three
+    state variables (the cos^2, sin^2 and sin*cos parts) that decay and rotate each step, as in
+    EDLUT's SimetricCosState. value right after add() includes that spike with k(0) = 1.
+    """
+    def __init__(self, n, tau, exponent, dt):
+        self.C = np.zeros(n); self.S = np.zeros(n); self.X = np.zeros(n)
+        c, s = np.cos(np.pi / 2 * dt / tau), np.sin(np.pi / 2 * dt / tau)
+        self.e = np.exp(-exponent * dt / tau)
+        self.cc, self.ss, self.cs = c * c, s * s, c * s
+
+    @property
+    def value(self):
+        return self.C
+
+    def advance(self):
+        """move every trace dt forward in time"""
+        C, S, X = self.C, self.S, self.X
+        self.C = self.e * (C * self.cc + S * self.ss - 2 * X * self.cs)
+        self.S = self.e * (S * self.cc + C * self.ss + 2 * X * self.cs)
+        self.X = self.e * (X * (self.cc - self.ss) + (C - S) * self.cs)
+
+    def add(self, spikes):
+        """spikes: bool mask or distinct indices"""
+        self.C[spikes] += 1.0
 
 def restrictAngle(angle):
     return ((angle + np.pi) % (2*np.pi)) - np.pi 
@@ -210,24 +238,31 @@ class cerebellum:
 
     # --- DCN plasticity, Luque et al. 2016 (reading/luque_2016.pdf), Eqs. 5-8 ---
     # The paper gives the rules but no values. Each rule is set by the rate it settles at, chosen
-    # near this model's untrained rates (PC ~46 Hz, DCN ~153 Hz) so plasticity starts near rest.
-    # MF-DCN (Eqs. 5-6): LTP = fixed MF_DCN_ALPHA per MF spike; LTD = MF_DCN_BETA * k(t_MF - t_PC)
-    # for each MF spike within the kernel window (before or after) of a PC spike reaching that DCN.
-    # Balance: alpha = beta * r_PC * dt * sum_k  ->  PCs above MF_DCN_PC_RATE depress, below potentiate.
+    # near this model's untrained rates (PC ~47 Hz, DCN ~190 Hz with sub-steps) so plasticity starts near rest.
+    # PCs and DCNs run SUBSTEPS sub-steps per 2 ms tick so the 5 ms kernels see real spike timing
+    # (on the 2 ms grid, regular DCN firing aliased against the kernel's cos^2 lobes).
+    # MF-DCN (Eqs. 5-6): LTP = fixed MF_DCN_ALPHA per MF spike; LTD = mf_dcn_beta * k(t_MF - t_PC)
+    # for every MF spike before or after a PC spike reaching that DCN.
+    # Balance: alpha = beta * r_PC * integral(k)  ->  PCs above MF_DCN_PC_RATE depress, below potentiate.
     MF_DCN_ALPHA      = 3e-15     # (S) per MF spike
     MF_DCN_PC_RATE    = 45.0      # (Hz) PC rate where MF-DCN LTP and LTD balance (sets MF_DCN_BETA)
-    MF_DCN_SIGMA      = 20e-3     # (s) kernel width sigma_MF-DCN
-    MF_DCN_KBETA      = 1.0       # kernel beta of Eq. 5
+    MF_DCN_TAU        = 5e-3      # (s) kernel tau, EDLUT SimetricCosAdditiveKernel (cos^2 zero at t = tau)
+    MF_DCN_EXPONENT   = 1.0       # kernel decay exp(-exponent*t/tau), EDLUT
     # weight caps: per-synapse peak conductances of Luque 2016 Table A1 (DCN excitatory 1 nS,
     # inhibitory 30 nS); EDLUT bounds a plastic synapse's weight by its peak conductance
     MF_DCN_W_MIN, MF_DCN_W_MAX = 0.0, 1e-9     # (S) per MF-DCN synapse, Table A1
     # PC-DCN symmetric i-STDP (Eq. 8): every PC spike depresses by PC_DCN_LTD_MAX; every PC/DCN
-    # spike pair potentiates by PC_DCN_LTP_MAX * k(t_DCN - t_PC). Balance: the DCN settles at
-    # PC_DCN_DCN_RATE = LTD_MAX / (LTP_MAX * dt * sum_k) (sets PC_DCN_LTP_MAX).
+    # spike pair potentiates by pc_dcn_ltp_max * k(t_DCN - t_PC). Balance: the DCN settles at
+    # PC_DCN_DCN_RATE = LTD_MAX / (LTP_MAX * integral(k)) (sets pc_dcn_ltp_max).
     PC_DCN_LTD_MAX    = 3.5e-13   # (S) per PC spike
-    PC_DCN_DCN_RATE   = 150.0     # (Hz) DCN rate where PC-DCN LTP and LTD balance
-    PC_DCN_SIGMA      = 20e-3     # (s) kernel width sigma_PC-DCN
+    PC_DCN_DCN_RATE   = 190.0     # (Hz) DCN rate where PC-DCN LTP and LTD balance (untrained rate with sub-steps)
+    # fraction of random-timing PC/DCN pairs the kernel catches in the closed loop (PC spikes shape
+    # DCN spike timing); measured in the untrained loop, see README
+    PC_DCN_PAIR_FACTOR = 0.96
+    PC_DCN_TAU        = 5e-3      # (s) kernel tau, EDLUT SimetricCosSTDPAdditiveKernel
+    PC_DCN_EXPONENT   = 1.0       # kernel decay, EDLUT
     PC_DCN_W_MIN, PC_DCN_W_MAX = 0.0, 30e-9    # (S) per PC-DCN synapse, Table A1
+    SUBSTEPS = 8              # PC/DCN sub-steps per tick (0.25 ms)
 
     def __init__(self, qMins, qdMins, qMaxs, qdMaxs, n_dof=6, qdCurMins=None, qdCurMaxs=None):
         # qdMins/qdMaxs encode the desired velocity; qdCurMins/qdCurMaxs encode the measured
@@ -291,8 +326,8 @@ class cerebellum:
         self.mf_out     = np.zeros(self.nMF * n_dof, dtype=np.float64)
 
         self.pf_pc_wts = np.full((self.nGC * n_dof, self.nPC * n_dof), cerebellum.INIT_PF_PC_WT)
-        self.pc_out = np.zeros(self.nPC * n_dof, dtype=bool)
-        self.dcnOut = np.zeros(self.nDCN * n_dof, dtype=bool)   # last DCN output (kept for the raster plot)
+        self.pc_out = np.zeros(self.nPC * n_dof, dtype=np.int64)    # PC spikes this tick (count over sub-steps)
+        self.dcnOut = np.zeros(self.nDCN * n_dof, dtype=np.int64)   # DCN spikes this tick (torque + raster plot)
 
         self.pcNeurons     = LIFPopulation(n=self.nPC * n_dof, params=PC_params)
         self.dcnNeurons    = LIFPopulation(n=self.nDCN * n_dof, params=DCN_params)
@@ -304,26 +339,23 @@ class cerebellum:
         # pre-calculate a bunch of these values
         self.kernelLookup = self.makeKernelLookup() 
 
-        # DCN STDP kernels, indexed by lag in ticks
-        self.mf_dcn_window = kernel_window(self.timeStep, cerebellum.MF_DCN_SIGMA)
-        self.pc_dcn_window = kernel_window(self.timeStep, cerebellum.PC_DCN_SIGMA)
-        self.mf_dcn_kernel = dcn_stdp_kernel(np.arange(self.mf_dcn_window + 1), self.timeStep,
-                                             cerebellum.MF_DCN_SIGMA, cerebellum.MF_DCN_KBETA)
-        self.pc_dcn_kernel = dcn_stdp_kernel(np.arange(self.pc_dcn_window + 1), self.timeStep,
-                                             cerebellum.PC_DCN_SIGMA)
-        # sum of the kernel over every pair lag, -window..window (lag 0 once)
-        mf_k_sum = self.mf_dcn_kernel[0] + 2 * self.mf_dcn_kernel[1:].sum()
-        pc_k_sum = self.pc_dcn_kernel[0] + 2 * self.pc_dcn_kernel[1:].sum()
-        self.mf_dcn_beta = cerebellum.MF_DCN_ALPHA / (cerebellum.MF_DCN_PC_RATE * self.timeStep * mf_k_sum)
-        self.pc_dcn_ltp_max = cerebellum.PC_DCN_LTD_MAX / (cerebellum.PC_DCN_DCN_RATE * self.timeStep * pc_k_sum)
-
-        # spike histories for the DCN rules: ring buffers indexed by tick % length.
-        # Slots for ticks before the first are empty (MF index -1, no PC/DCN spikes).
-        self.mf_hist_len = self.mf_dcn_window + 1
-        self.mf_hist = np.full((self.mf_hist_len, self.nMF_active), -1, dtype=np.int64)
-        self.spk_hist_len = max(self.mf_dcn_window, self.pc_dcn_window) + 1
-        self.pc_hist = np.zeros((self.spk_hist_len, self.nPC * n_dof), dtype=bool)
-        self.dcn_hist = np.zeros((self.spk_hist_len, self.nDCN * n_dof), dtype=bool)
+        # DCN STDP: exact kernel traces stepped every sub-step
+        self.subStep = self.timeStep / cerebellum.SUBSTEPS
+        mf_k_int = dcn_kernel_integral(cerebellum.MF_DCN_TAU, cerebellum.MF_DCN_EXPONENT)
+        pc_k_int = dcn_kernel_integral(cerebellum.PC_DCN_TAU, cerebellum.PC_DCN_EXPONENT)
+        self.mf_dcn_beta = cerebellum.MF_DCN_ALPHA / (cerebellum.MF_DCN_PC_RATE * mf_k_int)
+        self.pc_dcn_ltp_max = cerebellum.PC_DCN_LTD_MAX / (cerebellum.PC_DCN_DCN_RATE * pc_k_int
+                                                         * cerebellum.PC_DCN_PAIR_FACTOR)
+        nmf, npc = self.nMF * n_dof, self.nPC * n_dof
+        mk = (cerebellum.MF_DCN_TAU, cerebellum.MF_DCN_EXPONENT, self.subStep)
+        pk = (cerebellum.PC_DCN_TAU, cerebellum.PC_DCN_EXPONENT, self.subStep)
+        self.mf_trace = SymCosTrace(nmf, *mk)       # MF spikes, per MF (MF-DCN)
+        self.pc_trace_mf = SymCosTrace(npc, *mk)    # PC spikes, per DCN (MF-DCN)
+        self.pc_trace = SymCosTrace(npc, *pk)       # PC spikes, per synapse (PC-DCN)
+        self.dcn_trace = SymCosTrace(npc, *pk)      # DCN spikes, per synapse (PC-DCN)
+        # spikes of each sub-step of the last tick, [SUBSTEPS x n]
+        self.pc_sub = np.zeros((cerebellum.SUBSTEPS, npc), dtype=bool)
+        self.dcn_sub = np.zeros((cerebellum.SUBSTEPS, npc), dtype=bool)
 
     def setActiveSites(self, pf_pc=True, mf_dcn=True, pc_dcn=True):
         """Turn learning on/off per synaptic site (Experiment.plastic). Frozen sites keep their weights."""
@@ -487,76 +519,64 @@ class cerebellum:
                     np.add.at(pf_pc_wts, (R, C), V)
                     pf_pc_wts[R, C] = np.clip(pf_pc_wts[R, C], cerebellum.W_MIN, cerebellum.W_MAX)
 
-    def PCstep(self, dt):
+    def PCinput(self):
+        """PF-PC learning for this tick, then the PF drive onto the PCs"""
         pf_idx = np.nonzero(self.pfs)[0]
         cf_idx = np.nonzero(self.cf_output)[0]
         if self.plastic_pf_pc:
             self.update_pf_pc_weights(self.pf_pc_wts, pf_idx, cf_idx, current_t=self.t, history=self.pf_history)
-        pc_ampa_inp = np.sum(self.pf_pc_wts[pf_idx], axis=0)
-        self.pc_out = self.pcNeurons.step(dt=dt, ampa_input=pc_ampa_inp)
+        return np.sum(self.pf_pc_wts[pf_idx], axis=0)
 
-    def update_mf_dcn_weights(self):
+    def dcn_stdp_substep(self, sub, pc_spk, dcn_spk):
         """
-        MF-DCN STDP (Luque 2016 Eqs. 5-6) for this tick. MF, PC and DCN spikes of this tick are in
-        the histories at lag 0. Each (MF spike, PC spike) pair within the window is counted once:
-        PC spikes now pair with MF spikes at lags 0..W, MF spikes now with PC spikes at lags 1..W.
-        PC i -> DCN i, so a PC spike in column i depresses the MF synapses onto DCN i.
+        MF-DCN (Luque 2016 Eqs. 5-6) and PC-DCN (Eq. 8) STDP for one sub-step. MFs fire at sub-step 0
+        (mf_idx). Each spike pair is counted once: a spike pairs with the earlier spikes already in the
+        traces, and same-sub-step pairs with k(0) = 1. PC i -> DCN i.
         """
-        t, W, k = self.t, self.mf_dcn_window, self.mf_dcn_kernel
-        w = self.mf_dcn_wts
-        mf_now = self.mf_idx
-        pc_cols = np.flatnonzero(self.pc_out)
-        # LTP: fixed jump at every MF spike, on all its DCN targets
-        w[mf_now, :] += cerebellum.MF_DCN_ALPHA
-        # LTD, PC spikes now x MF spikes now and before
-        if pc_cols.size > 0:
-            d = np.zeros(w.shape[0])
-            for lag in range(W + 1):
-                rows = self.mf_hist[(t - lag) % self.mf_hist_len]
-                d[rows[rows >= 0]] += k[lag]   # rows are distinct within a tick
-            w[:, pc_cols] -= self.mf_dcn_beta * d[:, None]
-        # LTD, MF spikes now x PC spikes before
-        c = np.zeros(w.shape[1])
-        for lag in range(1, W + 1):
-            c += k[lag] * self.pc_hist[(t - lag) % self.spk_hist_len]
-        w[mf_now, :] -= self.mf_dcn_beta * c
-        # clamp what changed
-        w[mf_now, :] = np.clip(w[mf_now, :], cerebellum.MF_DCN_W_MIN, cerebellum.MF_DCN_W_MAX)
-        if pc_cols.size > 0:
-            w[:, pc_cols] = np.clip(w[:, pc_cols], cerebellum.MF_DCN_W_MIN, cerebellum.MF_DCN_W_MAX)
-
-    def update_pc_dcn_weights(self):
-        """
-        PC-DCN symmetric i-STDP (Luque 2016 Eq. 8) for this tick: every PC spike depresses its
-        synapse by LTD_MAX; every (PC spike, DCN spike) pair of the same synapse within the window
-        potentiates it by LTP_MAX * k(lag), each pair counted once (as in update_mf_dcn_weights).
-        """
-        t, W, k = self.t, self.pc_dcn_window, self.pc_dcn_kernel
-        pre = self.pc_out
-        post = self.dcnOut
-        dcn_trace = np.zeros(pre.size)   # sum of k over DCN spikes at lags 0..W
-        pc_trace = np.zeros(pre.size)    # sum of k over PC spikes at lags 1..W
-        for lag in range(W + 1):
-            slot = (t - lag) % self.spk_hist_len
-            dcn_trace += k[lag] * self.dcn_hist[slot]
-            if lag > 0:
-                pc_trace += k[lag] * self.pc_hist[slot]
-        dw = self.pc_dcn_ltp_max * (pre * dcn_trace + post * pc_trace) - cerebellum.PC_DCN_LTD_MAX * pre
-        self.pc_dcn_wts = np.clip(self.pc_dcn_wts + dw, cerebellum.PC_DCN_W_MIN, cerebellum.PC_DCN_W_MAX)
-
-    def DCNstep(self, dt):
-        mf_ampa = self.mf_dcn_wts[self.mf_idx].sum(axis=0)
-        self.dcnOut = self.dcnNeurons.step(dt=dt, ampa_input=(self.W_CF_DCN_AMPA*self.cf_output + mf_ampa),
-                                           nmda_input=(self.W_CF_DCN_NMDA*self.cf_output),
-                                           gaba_input=(self.pc_out*self.pc_dcn_wts))
-        # this tick's spikes go in at lag 0, then the DCN synapses learn
-        self.mf_hist[self.t % self.mf_hist_len] = self.mf_idx
-        self.pc_hist[self.t % self.spk_hist_len] = self.pc_out
-        self.dcn_hist[self.t % self.spk_hist_len] = self.dcnOut
+        for tr in (self.mf_trace, self.pc_trace_mf, self.pc_trace, self.dcn_trace):
+            tr.advance()
         if self.plastic_mf_dcn:
-            self.update_mf_dcn_weights()
+            w = self.mf_dcn_wts
+            if sub == 0:
+                mf = self.mf_idx
+                # LTP: fixed jump at every MF spike; LTD against earlier PC spikes onto each DCN
+                w[mf, :] += cerebellum.MF_DCN_ALPHA - self.mf_dcn_beta * self.pc_trace_mf.value
+                w[mf, :] = np.clip(w[mf, :], cerebellum.MF_DCN_W_MIN, cerebellum.MF_DCN_W_MAX)
+        if sub == 0:
+            self.mf_trace.add(self.mf_idx)
+        if self.plastic_mf_dcn:
+            cols = np.flatnonzero(pc_spk)
+            if cols.size > 0:
+                # LTD: PC spikes now x MF spikes now and before
+                w[:, cols] -= self.mf_dcn_beta * self.mf_trace.value[:, None]
+                w[:, cols] = np.clip(w[:, cols], cerebellum.MF_DCN_W_MIN, cerebellum.MF_DCN_W_MAX)
+        self.pc_trace_mf.add(pc_spk)
         if self.plastic_pc_dcn:
-            self.update_pc_dcn_weights()
+            dw = (self.pc_dcn_ltp_max * (pc_spk * self.dcn_trace.value + dcn_spk * self.pc_trace.value
+                                         + (pc_spk & dcn_spk))
+                  - cerebellum.PC_DCN_LTD_MAX * pc_spk)
+            self.pc_dcn_wts = np.clip(self.pc_dcn_wts + dw, cerebellum.PC_DCN_W_MIN, cerebellum.PC_DCN_W_MAX)
+        self.pc_trace.add(pc_spk)
+        self.dcn_trace.add(dcn_spk)
+
+    def PC_DCN_steps(self, dt):
+        """PCs and DCNs over one tick in SUBSTEPS sub-steps. PF/MF/CF input arrives at sub-step 0;
+        a PC spike reaches its DCN in the same sub-step."""
+        pc_inp = self.PCinput()
+        dcn_ampa = self.W_CF_DCN_AMPA * self.cf_output + self.mf_dcn_wts[self.mf_idx].sum(axis=0)
+        dcn_nmda = self.W_CF_DCN_NMDA * self.cf_output
+        h = dt / cerebellum.SUBSTEPS
+        for sub in range(cerebellum.SUBSTEPS):
+            first = sub == 0
+            pc_spk = self.pcNeurons.step(dt=h, ampa_input=pc_inp if first else None)
+            dcn_spk = self.dcnNeurons.step(dt=h, ampa_input=dcn_ampa if first else None,
+                                           nmda_input=dcn_nmda if first else None,
+                                           gaba_input=pc_spk * self.pc_dcn_wts)
+            self.dcn_stdp_substep(sub, pc_spk, dcn_spk)
+            self.pc_sub[sub] = pc_spk
+            self.dcn_sub[sub] = dcn_spk
+        self.pc_out = self.pc_sub.sum(axis=0)
+        self.dcnOut = self.dcn_sub.sum(axis=0)
         return self.dcnOut
 
     def dcnToTorque(self, dcnOut, dt):
@@ -574,8 +594,7 @@ class cerebellum:
         self.granularLayer(restrictAngle(q), qd, restrictAngle(qdes), qddes, dt)
         self.climbingFibers(qErr, qdErr, dt)
         # now we have spikes from the PFs and the CFs in cf_output and pfs
-        self.PCstep(dt)
-        dcnOut = self.DCNstep(dt)
+        dcnOut = self.PC_DCN_steps(dt)
         corr = self.dcnToTorque(dcnOut, dt)
         self.t += 1
         return(corr)

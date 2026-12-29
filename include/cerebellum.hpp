@@ -49,26 +49,33 @@ public:
 
     // --- DCN plasticity, Luque et al. 2016 (reading/luque_2016.pdf), Eqs. 5-8 ---
     // The paper gives the rules but no values. Each rule is set by the rate it settles at, chosen
-    // near this model's untrained rates (PC ~46 Hz, DCN ~153 Hz) so plasticity starts near rest.
+    // near this model's untrained rates (PC ~47 Hz, DCN ~190 Hz with sub-steps) so plasticity starts near rest.
+    // PCs and DCNs run SUBSTEPS sub-steps per 2 ms tick so the 5 ms kernels see real spike timing
+    // (on the 2 ms grid, regular DCN firing aliased against the kernel's cos^2 lobes).
     // MF-DCN (Eqs. 5-6): LTP = fixed MF_DCN_ALPHA per MF spike; LTD = mf_dcn_beta * k(t_MF - t_PC)
-    // for each MF spike within the kernel window (before or after) of a PC spike reaching that DCN.
-    // Balance: alpha = beta * r_PC * dt * sum_k  ->  PCs above MF_DCN_PC_RATE depress, below potentiate.
+    // for every MF spike before or after a PC spike reaching that DCN.
+    // Balance: alpha = beta * r_PC * integral(k)  ->  PCs above MF_DCN_PC_RATE depress, below potentiate.
     static constexpr double MF_DCN_ALPHA = 3e-15;      // (S) per MF spike
     static constexpr double MF_DCN_PC_RATE = 45.0;     // (Hz) PC rate where MF-DCN LTP and LTD balance (sets mf_dcn_beta)
-    static constexpr double MF_DCN_SIGMA = 20e-3;      // (s) kernel width sigma_MF-DCN
-    static constexpr double MF_DCN_KBETA = 1.0;        // kernel beta of Eq. 5
+    static constexpr double MF_DCN_TAU = 5e-3;         // (s) kernel tau, EDLUT SimetricCosAdditiveKernel
+    static constexpr double MF_DCN_EXPONENT = 1.0;     // kernel decay exp(-exponent*t/tau), EDLUT
     // weight caps: per-synapse peak conductances of Luque 2016 Table A1 (DCN excitatory 1 nS,
     // inhibitory 30 nS); EDLUT bounds a plastic synapse's weight by its peak conductance
     static constexpr double MF_DCN_W_MIN = 0.0;        // (S) per MF-DCN synapse
     static constexpr double MF_DCN_W_MAX = 1e-9;       // Table A1
     // PC-DCN symmetric i-STDP (Eq. 8): every PC spike depresses by PC_DCN_LTD_MAX; every PC/DCN
     // spike pair potentiates by pc_dcn_ltp_max * k(t_DCN - t_PC). Balance: the DCN settles at
-    // PC_DCN_DCN_RATE = LTD_MAX / (LTP_MAX * dt * sum_k) (sets pc_dcn_ltp_max).
+    // PC_DCN_DCN_RATE = LTD_MAX / (LTP_MAX * integral(k)) (sets pc_dcn_ltp_max).
     static constexpr double PC_DCN_LTD_MAX = 3.5e-13;  // (S) per PC spike
-    static constexpr double PC_DCN_DCN_RATE = 150.0;   // (Hz) DCN rate where PC-DCN LTP and LTD balance
-    static constexpr double PC_DCN_SIGMA = 20e-3;      // (s) kernel width sigma_PC-DCN
+    static constexpr double PC_DCN_DCN_RATE = 190.0;   // (Hz) DCN rate where PC-DCN LTP and LTD balance (untrained rate with sub-steps)
+    // fraction of random-timing PC/DCN pairs the kernel catches in the closed loop (PC spikes shape
+    // DCN spike timing); measured in the untrained loop, see README
+    static constexpr double PC_DCN_PAIR_FACTOR = 0.96;
+    static constexpr double PC_DCN_TAU = 5e-3;         // (s) kernel tau, EDLUT SimetricCosSTDPAdditiveKernel
+    static constexpr double PC_DCN_EXPONENT = 1.0;     // kernel decay, EDLUT
     static constexpr double PC_DCN_W_MIN = 0.0;        // (S) per PC-DCN synapse
     static constexpr double PC_DCN_W_MAX = 30e-9;      // Table A1
+    static constexpr int SUBSTEPS = 8;                 // PC/DCN sub-steps per tick (0.25 ms)
 
     // Signature order matches the Python constructor exactly:
     // __init__(self, qMins, qdMins, qMaxs, qdMaxs, n_dof=6, qdCurMins=None, qdCurMaxs=None)
@@ -130,29 +137,17 @@ public:
 
         kernelLookup = makeKernelLookup();
 
-        // DCN STDP kernels, indexed by lag in ticks
-        mf_dcn_window = kernel_window(timeStep, MF_DCN_SIGMA);
-        pc_dcn_window = kernel_window(timeStep, PC_DCN_SIGMA);
-        for (int lag = 0; lag <= mf_dcn_window; ++lag)
-            mf_dcn_kernel.push_back(dcn_stdp_kernel(lag, timeStep, MF_DCN_SIGMA, MF_DCN_KBETA));
-        for (int lag = 0; lag <= pc_dcn_window; ++lag)
-            pc_dcn_kernel.push_back(dcn_stdp_kernel(lag, timeStep, PC_DCN_SIGMA));
-        // sum of the kernel over every pair lag, -window..window (lag 0 once)
-        double mf_k_sum = 0.0, pc_k_sum = 0.0;
-        for (std::size_t lag = 1; lag < mf_dcn_kernel.size(); ++lag) mf_k_sum += mf_dcn_kernel[lag];
-        for (std::size_t lag = 1; lag < pc_dcn_kernel.size(); ++lag) pc_k_sum += pc_dcn_kernel[lag];
-        mf_k_sum = mf_dcn_kernel[0] + 2 * mf_k_sum;
-        pc_k_sum = pc_dcn_kernel[0] + 2 * pc_k_sum;
-        mf_dcn_beta = MF_DCN_ALPHA / (MF_DCN_PC_RATE * timeStep * mf_k_sum);
-        pc_dcn_ltp_max = PC_DCN_LTD_MAX / (PC_DCN_DCN_RATE * timeStep * pc_k_sum);
-
-        // spike histories for the DCN rules: ring buffers indexed by tick % length.
-        // Slots for ticks before the first are empty (MF index -1, no PC/DCN spikes).
-        mf_hist_len = static_cast<std::size_t>(mf_dcn_window) + 1;
-        mf_hist.assign(mf_hist_len * nMF_active, -1);
-        spk_hist_len = static_cast<std::size_t>(std::max(mf_dcn_window, pc_dcn_window)) + 1;
-        pc_hist.assign(spk_hist_len * n_pc_total, 0);
-        dcn_hist.assign(spk_hist_len * n_dcn_total, 0);
+        // DCN STDP: exact kernel traces stepped every sub-step
+        mf_dcn_beta = MF_DCN_ALPHA / (MF_DCN_PC_RATE * dcn_kernel_integral(MF_DCN_TAU, MF_DCN_EXPONENT));
+        pc_dcn_ltp_max = PC_DCN_LTD_MAX / (PC_DCN_DCN_RATE * dcn_kernel_integral(PC_DCN_TAU, PC_DCN_EXPONENT)
+                                           * PC_DCN_PAIR_FACTOR);
+        mf_trace = SymCosTrace(nMF * nJoints, MF_DCN_TAU, MF_DCN_EXPONENT, subStep);
+        pc_trace_mf = SymCosTrace(n_pc_total, MF_DCN_TAU, MF_DCN_EXPONENT, subStep);
+        pc_trace = SymCosTrace(n_pc_total, PC_DCN_TAU, PC_DCN_EXPONENT, subStep);
+        dcn_trace = SymCosTrace(n_pc_total, PC_DCN_TAU, PC_DCN_EXPONENT, subStep);
+        pc_sub.assign(static_cast<std::size_t>(SUBSTEPS) * n_pc_total, 0);
+        dcn_sub.assign(static_cast<std::size_t>(SUBSTEPS) * n_dcn_total, 0);
+        dcnOut.assign(n_dcn_total, 0);
     }
 
     // Turn learning on/off per synaptic site (Experiment.plastic). Frozen sites keep their weights.
@@ -205,8 +200,8 @@ public:
 
     std::size_t n_pc_total;
     std::vector<double> pf_pc_wts;  // flat, row-major: [nGC*nJoints x n_pc_total]
-    std::vector<uint8_t> pc_out;
-    std::vector<uint8_t> dcnOut;  // last DCN output (kept for the raster plot)
+    std::vector<uint8_t> pc_out;  // PC spikes this tick (count over sub-steps)
+    std::vector<uint8_t> dcnOut;  // DCN spikes this tick (torque + raster plot)
 
     LIFPopulation pcNeurons;
     LIFPopulation dcnNeurons;
@@ -214,6 +209,7 @@ public:
     std::vector<double> prevDCN;  // flat, row-major: [15 x nJoints]
 
     static constexpr double timeStep = 2e-3;
+    static constexpr double subStep = timeStep / SUBSTEPS;
 
     std::array<double, 201> kernelLookup{};  // kernelLookup[k] == python's kernelLookup[-k], k in [0,200]
 
@@ -235,15 +231,14 @@ public:
     // PC -> DCN: one-to-one (PC i inhibits DCN i)
     std::vector<double> pc_dcn_wts;
 
-    // DCN STDP kernels (indexed by lag in ticks) and the derived LTD / LTP amplitudes
-    int mf_dcn_window = 0, pc_dcn_window = 0;
-    std::vector<double> mf_dcn_kernel, pc_dcn_kernel;
+    // DCN STDP amplitudes and kernel traces (stepped every sub-step)
     double mf_dcn_beta = 0.0, pc_dcn_ltp_max = 0.0;
-
-    // spike histories, ring buffers indexed by tick % length (row-major [length x n])
-    std::size_t mf_hist_len = 0, spk_hist_len = 0;
-    std::vector<int64_t> mf_hist;
-    std::vector<uint8_t> pc_hist, dcn_hist;
+    SymCosTrace mf_trace;      // MF spikes, per MF (MF-DCN)
+    SymCosTrace pc_trace_mf;   // PC spikes, per DCN (MF-DCN)
+    SymCosTrace pc_trace;      // PC spikes, per synapse (PC-DCN)
+    SymCosTrace dcn_trace;     // DCN spikes, per synapse (PC-DCN)
+    // spikes of each sub-step of the last tick, row-major [SUBSTEPS x n]
+    std::vector<uint8_t> pc_sub, dcn_sub;
 
     std::array<double, 201> makeKernelLookup() const {
         std::array<double, 201> table{};
@@ -423,7 +418,8 @@ public:
         }
     }
 
-    void PCstep(double dt) {
+    // PF-PC learning for this tick, then the PF drive onto the PCs (pc_ampa_inp_)
+    void PCinput() {
         std::vector<int64_t>& pf_idx = pf_idx_;
         std::vector<int64_t>& cf_idx = cf_idx_;
         pf_idx.clear();
@@ -441,101 +437,59 @@ public:
             const double* row_ptr = &pf_pc_wts[static_cast<std::size_t>(row) * n_pc_total];
             for (std::size_t c = 0; c < n_pc_total; ++c) pc_ampa_inp[c] += row_ptr[c];
         }
-        pc_out = pcNeurons.step(dt, pc_ampa_inp.data());
     }
 
-    // ring-buffer slot of tick `tick`; wraps negative ticks (before the first) like Python's %
-    static std::size_t ring_slot(int64_t tick, std::size_t len) {
-        const int64_t n = static_cast<int64_t>(len);
-        return static_cast<std::size_t>(((tick % n) + n) % n);
+    // MF-DCN (Luque 2016 Eqs. 5-6) and PC-DCN (Eq. 8) STDP for one sub-step. MFs fire at sub-step 0
+    // (mf_idx). Each spike pair is counted once: a spike pairs with the earlier spikes already in
+    // the traces, and same-sub-step pairs with k(0) = 1. PC i -> DCN i.
+    void dcn_stdp_substep(int sub, const std::vector<uint8_t>& pc_spk, const std::vector<uint8_t>& dcn_spk) {
+        mf_trace.advance();
+        pc_trace_mf.advance();
+        pc_trace.advance();
+        dcn_trace.advance();
+        if (plastic_mf_dcn && sub == 0) {
+            // LTP: fixed jump at every MF spike; LTD against earlier PC spikes onto each DCN
+            for (int64_t row : mf_idx) {
+                double* w = &mf_dcn_wts[static_cast<std::size_t>(row) * n_dcn_total];
+                for (std::size_t c = 0; c < n_dcn_total; ++c)
+                    w[c] = std::clamp(w[c] + (MF_DCN_ALPHA - mf_dcn_beta * pc_trace_mf.C[c]), MF_DCN_W_MIN, MF_DCN_W_MAX);
+            }
+        }
+        if (sub == 0)
+            for (int64_t row : mf_idx) mf_trace.C[static_cast<std::size_t>(row)] += 1.0;
+        if (plastic_mf_dcn) {
+            // LTD: PC spikes now x MF spikes now and before
+            const std::size_t n_mf_total = mf_trace.C.size();
+            for (std::size_t col = 0; col < n_dcn_total; ++col) {
+                if (!pc_spk[col]) continue;
+                for (std::size_t r = 0; r < n_mf_total; ++r) {
+                    double& w = mf_dcn_wts[r * n_dcn_total + col];
+                    w = std::clamp(w - mf_dcn_beta * mf_trace.C[r], MF_DCN_W_MIN, MF_DCN_W_MAX);
+                }
+            }
+        }
+        pc_trace_mf.add(pc_spk);
+        if (plastic_pc_dcn) {
+            for (std::size_t i = 0; i < n_pc_total; ++i) {
+                const double pre = pc_spk[i] ? 1.0 : 0.0, post = dcn_spk[i] ? 1.0 : 0.0;
+                if (pre == 0.0 && post == 0.0) continue;
+                const double dw = pc_dcn_ltp_max * (pre * dcn_trace.C[i] + post * pc_trace.C[i] + pre * post)
+                                  - PC_DCN_LTD_MAX * pre;
+                pc_dcn_wts[i] = std::clamp(pc_dcn_wts[i] + dw, PC_DCN_W_MIN, PC_DCN_W_MAX);
+            }
+        }
+        pc_trace.add(pc_spk);
+        dcn_trace.add(dcn_spk);
     }
 
-    // MF-DCN STDP (Luque 2016 Eqs. 5-6) for this tick. MF, PC and DCN spikes of this tick are in
-    // the histories at lag 0. Each (MF spike, PC spike) pair within the window is counted once:
-    // PC spikes now pair with MF spikes at lags 0..W, MF spikes now with PC spikes at lags 1..W.
-    // PC i -> DCN i, so a PC spike in column i depresses the MF synapses onto DCN i.
-    void update_mf_dcn_weights() {
-        const int W = mf_dcn_window;
-        const std::size_t n_mf_total = mf_dcn_wts.size() / n_dcn_total;
-        std::vector<int64_t>& pc_cols = pc_cols_;
-        pc_cols.clear();
-        for (std::size_t i = 0; i < n_pc_total; ++i)
-            if (pc_out[i]) pc_cols.push_back(static_cast<int64_t>(i));
-
-        // LTP: fixed jump at every MF spike, on all its DCN targets
-        for (int64_t row : mf_idx) {
-            double* w = &mf_dcn_wts[static_cast<std::size_t>(row) * n_dcn_total];
-            for (std::size_t c = 0; c < n_dcn_total; ++c) w[c] += MF_DCN_ALPHA;
-        }
-        // LTD, PC spikes now x MF spikes now and before
-        if (!pc_cols.empty()) {
-            std::vector<double>& d = mf_trace_;
-            d.assign(n_mf_total, 0.0);
-            for (int lag = 0; lag <= W; ++lag) {
-                const std::size_t slot = ring_slot(t - lag, mf_hist_len);
-                const int64_t* rows = &mf_hist[slot * nMF_active];
-                for (std::size_t r = 0; r < nMF_active; ++r)
-                    if (rows[r] >= 0) d[static_cast<std::size_t>(rows[r])] += mf_dcn_kernel[lag];
-            }
-            for (std::size_t r = 0; r < n_mf_total; ++r) {
-                if (d[r] == 0.0) continue;
-                const double v = mf_dcn_beta * d[r];
-                double* w = &mf_dcn_wts[r * n_dcn_total];
-                for (int64_t col : pc_cols) w[col] -= v;
-            }
-        }
-        // LTD, MF spikes now x PC spikes before
-        std::vector<double>& c = pc_trace_;
-        c.assign(n_dcn_total, 0.0);
-        for (int lag = 1; lag <= W; ++lag) {
-            const std::size_t slot = ring_slot(t - lag, spk_hist_len);
-            const uint8_t* spk = &pc_hist[slot * n_pc_total];
-            for (std::size_t i = 0; i < n_dcn_total; ++i)
-                if (spk[i]) c[i] += mf_dcn_kernel[lag];
-        }
-        for (int64_t row : mf_idx) {
-            double* w = &mf_dcn_wts[static_cast<std::size_t>(row) * n_dcn_total];
-            for (std::size_t i = 0; i < n_dcn_total; ++i) w[i] -= mf_dcn_beta * c[i];
-        }
-        // clamp what changed
-        for (int64_t row : mf_idx) {
-            double* w = &mf_dcn_wts[static_cast<std::size_t>(row) * n_dcn_total];
-            for (std::size_t i = 0; i < n_dcn_total; ++i) w[i] = std::clamp(w[i], MF_DCN_W_MIN, MF_DCN_W_MAX);
-        }
-        for (int64_t col : pc_cols)
-            for (std::size_t r = 0; r < n_mf_total; ++r) {
-                double& w = mf_dcn_wts[r * n_dcn_total + static_cast<std::size_t>(col)];
-                w = std::clamp(w, MF_DCN_W_MIN, MF_DCN_W_MAX);
-            }
-    }
-
-    // PC-DCN symmetric i-STDP (Luque 2016 Eq. 8) for this tick: every PC spike depresses its
-    // synapse by LTD_MAX; every (PC spike, DCN spike) pair of the same synapse within the window
-    // potentiates it by LTP_MAX * k(lag), each pair counted once (as in update_mf_dcn_weights).
-    void update_pc_dcn_weights() {
-        const int W = pc_dcn_window;
-        for (std::size_t i = 0; i < n_pc_total; ++i) {
-            const bool pre = pc_out[i] != 0;
-            const bool post = dcnOut[i] != 0;
-            if (!pre && !post) continue;
-            double dcn_trace = 0.0;  // sum of k over DCN spikes at lags 0..W
-            double pc_trace = 0.0;   // sum of k over PC spikes at lags 1..W
-            for (int lag = 0; lag <= W; ++lag) {
-                const std::size_t slot = ring_slot(t - lag, spk_hist_len);
-                if (dcn_hist[slot * n_dcn_total + i]) dcn_trace += pc_dcn_kernel[lag];
-                if (lag > 0 && pc_hist[slot * n_pc_total + i]) pc_trace += pc_dcn_kernel[lag];
-            }
-            const double dw = pc_dcn_ltp_max * ((pre ? dcn_trace : 0.0) + (post ? pc_trace : 0.0))
-                              - (pre ? PC_DCN_LTD_MAX : 0.0);
-            pc_dcn_wts[i] = std::clamp(pc_dcn_wts[i] + dw, PC_DCN_W_MIN, PC_DCN_W_MAX);
-        }
-    }
-
-    const std::vector<uint8_t>& DCNstep(double dt) {
+    // PCs and DCNs over one tick in SUBSTEPS sub-steps. PF/MF/CF input arrives at sub-step 0;
+    // a PC spike reaches its DCN in the same sub-step.
+    const std::vector<uint8_t>& PC_DCN_steps(double dt) {
+        PCinput();
         std::vector<double>& ampa_in = dcn_ampa_in_;
         std::vector<double>& nmda_in = dcn_nmda_in_;
         std::vector<double>& gaba_in = dcn_gaba_in_;
-        // MF drive: sum of the weights from this tick's MFs
+        // MF drive: sum of the weights from this tick's MFs, plus the CFs
         ampa_in.assign(n_dcn_total, 0.0);
         for (int64_t row : mf_idx) {
             const double* w = &mf_dcn_wts[static_cast<std::size_t>(row) * n_dcn_total];
@@ -547,18 +501,22 @@ public:
             const double cf = cf_output[i] ? 1.0 : 0.0;
             ampa_in[i] = W_CF_DCN_AMPA * cf + ampa_in[i];
             nmda_in[i] = W_CF_DCN_NMDA * cf;
-            gaba_in[i] = (pc_out[i] ? 1.0 : 0.0) * pc_dcn_wts[i];
         }
-        dcnOut = dcnNeurons.step(dt, ampa_in.data(), nmda_in.data(), gaba_in.data());
-
-        // this tick's spikes go in at lag 0, then the DCN synapses learn
-        const std::size_t ms = ring_slot(t, mf_hist_len);
-        std::copy(mf_idx.begin(), mf_idx.end(), mf_hist.begin() + ms * nMF_active);
-        const std::size_t ss = ring_slot(t, spk_hist_len);
-        std::copy(pc_out.begin(), pc_out.end(), pc_hist.begin() + ss * n_pc_total);
-        std::copy(dcnOut.begin(), dcnOut.end(), dcn_hist.begin() + ss * n_dcn_total);
-        if (plastic_mf_dcn) update_mf_dcn_weights();
-        if (plastic_pc_dcn) update_pc_dcn_weights();
+        const double h = dt / SUBSTEPS;
+        pc_out.assign(n_pc_total, 0);
+        dcnOut.assign(n_dcn_total, 0);
+        for (int sub = 0; sub < SUBSTEPS; ++sub) {
+            const bool first = sub == 0;
+            const std::vector<uint8_t>& pc_spk = pcNeurons.step(h, first ? pc_ampa_inp_.data() : nullptr);
+            for (std::size_t i = 0; i < n_dcn_total; ++i) gaba_in[i] = (pc_spk[i] ? 1.0 : 0.0) * pc_dcn_wts[i];
+            const std::vector<uint8_t>& dcn_spk = dcnNeurons.step(h, first ? ampa_in.data() : nullptr,
+                                                                  first ? nmda_in.data() : nullptr, gaba_in.data());
+            dcn_stdp_substep(sub, pc_spk, dcn_spk);
+            std::copy(pc_spk.begin(), pc_spk.end(), pc_sub.begin() + sub * n_pc_total);
+            std::copy(dcn_spk.begin(), dcn_spk.end(), dcn_sub.begin() + sub * n_dcn_total);
+            for (std::size_t i = 0; i < n_pc_total; ++i) pc_out[i] += pc_spk[i];
+            for (std::size_t i = 0; i < n_dcn_total; ++i) dcnOut[i] += dcn_spk[i];
+        }
         return dcnOut;
     }
 
@@ -569,7 +527,7 @@ public:
         std::vector<double> torques(rows, 0.0);
         for (std::size_t r = 0; r < rows; ++r) {
             double s = 0.0;
-            for (std::size_t c = 0; c < cols; ++c) s += dcnOut[r * cols + c] ? 1.0 : 0.0;
+            for (std::size_t c = 0; c < cols; ++c) s += static_cast<double>(dcnOut[r * cols + c]);
             torques[r] = s;
         }
         for (std::size_t r = 1; r < rows; r += 2) torques[r] *= -1.0;
@@ -604,8 +562,7 @@ public:
         granularLayer(restrictAngle(q), qd, restrictAngle(qdes), qddes, dt);
         climbingFibers(qErr, qdErr, dt);
         // now we have spikes from the PFs and the CFs in cf_output and pfs
-        PCstep(dt);
-        DCNstep(dt);
+        PC_DCN_steps(dt);
         // (Python checks `if dcnOut[150:199].any(): pass` here -- a no-op
         // left over from debugging. Omitted as genuinely dead code.)
         auto corr = dcnToTorque(dcnOut, dt);
@@ -620,6 +577,4 @@ private:
     std::vector<double> hist_time_;
     std::vector<uint8_t> row_touched_;   // per PF row, set while it is in touched_rows_
     std::vector<double> pc_ampa_inp_, dcn_ampa_in_, dcn_nmda_in_, dcn_gaba_in_;
-    std::vector<int64_t> pc_cols_;              // PCs that fired this tick (MF-DCN LTD)
-    std::vector<double> mf_trace_, pc_trace_;   // MF-DCN LTD kernel sums
 };
